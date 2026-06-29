@@ -1,0 +1,177 @@
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: notificationsystemdemo-sqlserver
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-Str0ng!Passw0rd123}"
+      MSSQL_AGENT_ENABLED: "true"
+    ports:
+      - "1433:1433"
+    volumes:
+      - sqlserver_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P $$MSSQL_SA_PASSWORD -Q \"SELECT 1\" -b -C"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: notificationsystemdemo-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  kafka:
+    image: bitnami/kafka:latest
+    container_name: notificationsystemdemo-kafka
+    environment:
+      KAFKA_CFG_NODE_ID: "1"
+      KAFKA_CFG_PROCESS_ROLES: broker,controller
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+    ports:
+      - "9094:9094"
+
+  kafka-init:
+    image: bitnami/kafka:3.7.0
+    depends_on:
+      kafka:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic notification-system-demo.kafka.order-created --partitions 1 --replication-factor 1 &&
+      kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic notification-system-demo.orders.cdc.dbo.Orders --partitions 1 --replication-factor 1 &&
+      kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic notification-system-demo.orders.dbo.OutboxMessages --partitions 1 --replication-factor 1 &&
+      kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic schema-history.notification-system-demo.orders.cdc --partitions 1 --replication-factor 1 &&
+      kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic schema-history.notification-system-demo.orders --partitions 1 --replication-factor 1
+    profiles: ["scaffold"]
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: notificationsystemdemo-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_started
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "8080:8080"
+
+  kafka-connect:
+    image: debezium/connect:3.5
+    container_name: notificationsystemdemo-kafka-connect
+    depends_on:
+      kafka:
+        condition: service_started
+      sqlserver:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: notification-system-demo-connect
+      CONFIG_STORAGE_TOPIC: notification-system-demo-connect-configs
+      OFFSET_STORAGE_TOPIC: notification-system-demo-connect-offsets
+      STATUS_STORAGE_TOPIC: notification-system-demo-connect-status
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      INTERNAL_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      INTERNAL_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      INTERNAL_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      INTERNAL_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      REST_ADVERTISED_HOST_NAME: kafka-connect
+    ports:
+      - "8083:8083"
+
+  kafka-connect-init:
+    image: curlimages/curl:8.10.1
+    container_name: notificationsystemdemo-kafka-connect-init
+    depends_on:
+      kafka-connect:
+        condition: service_started
+    volumes:
+      - ./docker/debezium:/config:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      until curl -fsS http://kafka-connect:8083/connectors >/dev/null; do sleep 5; done;
+      curl -fsS -X PUT
+      -H "Content-Type: application/json"
+      --data @/config/orders-outbox-connector.json
+      http://kafka-connect:8083/connectors/orders-outbox-cdc/config;
+      curl -fsS -X PUT
+      -H "Content-Type: application/json"
+      --data @/config/orders-cdc-connector.json
+      http://kafka-connect:8083/connectors/orders-table-cdc/config
+    profiles: ["scaffold"]
+
+  kafka-connect-orders-init:
+    image: curlimages/curl:8.10.1
+    container_name: notificationsystemdemo-kafka-connect-orders-init
+    depends_on:
+      kafka-connect:
+        condition: service_started
+    volumes:
+      - ./docker/debezium:/config:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      until curl -fsS http://kafka-connect:8083/connectors >/dev/null; do sleep 5; done;
+      curl -fsS -X PUT
+      -H "Content-Type: application/json"
+      --data @/config/orders-cdc-connector.json
+      http://kafka-connect:8083/connectors/orders-table-cdc/config
+    profiles: ["scaffold"]
+
+  orderservice:
+    image: notificationsystemdemo/orderservice:dev
+    container_name: notificationsystemdemo-orderservice
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      kafka:
+        condition: service_started
+      kafka-connect:
+        condition: service_started
+    environment:
+      ConnectionStrings__DefaultConnection: "Server=sqlserver,1433;Database=NotificationSystemDemo.Orders;User Id=sa;Password=Str0ng!Passw0rd123;TrustServerCertificate=True;Encrypt=False"
+      RabbitMq__HostName: rabbitmq
+      Kafka__BootstrapServers: kafka:9092
+    profiles: ["scaffold"]
+
+  notificationservice:
+    image: notificationsystemdemo/notificationservice:dev
+    container_name: notificationsystemdemo-notificationservice
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      kafka:
+        condition: service_started
+      kafka-connect:
+        condition: service_started
+    environment:
+      ConnectionStrings__NotificationConnection: "Server=sqlserver,1433;Database=NotificationSystemDemo.Notifications;User Id=sa;Password=Str0ng!Passw0rd123;TrustServerCertificate=True;Encrypt=False"
+      RabbitMq__HostName: rabbitmq
+      Kafka__BootstrapServers: kafka:9092
+    profiles: ["scaffold"]
+
+volumes:
+  sqlserver_data:
